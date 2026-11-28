@@ -1,0 +1,14 @@
+{
+  "name": "obsidian-voice-cloud-plugin",
+  "version": "1.0.0",
+  "description": "Mini-plugin Obsidian (iOS, Android e Desktop) para sincronizar com o Obsidian Voice Cloud",
+  "main": "main.js",
+  "scripts": {
+    "build": "node esbuild.config.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2",
+    "obsidian": "^1.7.7",
+    "typescript": "^5.7.3"
+  }
+}
