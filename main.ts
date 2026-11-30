@@ -5,6 +5,7 @@ import {
   Plugin,
   PluginSettingTab,
   Setting,
+  TFile,
   TFolder,
   normalizePath,
   requestUrl,
@@ -27,6 +28,7 @@ interface PendingNotePayload {
   target_path: string;
   title: string;
   markdown_content: string;
+  write_mode?: "create" | "append";
   created_at: string;
 }
 
@@ -159,7 +161,10 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       const ackIds: string[] = [];
 
       for (const note of notes) {
-        const finalPath = await this.saveNoteSafely(note.target_path, note.markdown_content);
+        const finalPath =
+          note.write_mode === "append"
+            ? await this.appendOrCreateNote(note.target_path, note.markdown_content)
+            : await this.saveNoteSafely(note.target_path, note.markdown_content);
         if (finalPath) {
           ackIds.push(note.id);
         }
@@ -185,6 +190,27 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       console.error("Voice Cloud sync error:", err);
       if (showNotice) new Notice("❌ Erro ao sincronizar com o Voice Cloud.");
     }
+  }
+
+  private async appendOrCreateNote(rawPath: string, content: string): Promise<string | null> {
+    const normalized = normalizePath(rawPath);
+    let existing = this.app.vault.getAbstractFileByPath(normalized);
+
+    // Se não encontrou pelo caminho exato, tenta localizar pelo nome do arquivo (.md)
+    if (!(existing instanceof TFile)) {
+      const targetBase = (normalized.split("/").pop() || normalized).replace(/\.md$/i, "").toLowerCase();
+      existing =
+        this.app.vault
+          .getMarkdownFiles()
+          .find((f) => f.basename.toLowerCase() === targetBase) || null;
+    }
+
+    if (existing instanceof TFile) {
+      await this.app.vault.append(existing, `\n\n${content}`);
+      return existing.path;
+    }
+
+    return this.saveNoteSafely(rawPath, content);
   }
 
   private async saveNoteSafely(rawPath: string, content: string): Promise<string | null> {
@@ -228,7 +254,7 @@ export default class VoiceCloudSyncPlugin extends Plugin {
           folders.push(file.path);
         }
       } else if (file.path.endsWith(".md")) {
-        notes.push(file.name.replace(/\.md$/, ""));
+        notes.push(file.path);
       }
     }
 
