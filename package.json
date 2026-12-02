@@ -1,7 +1,7 @@
 {
-  "name": "obsidian-voice-cloud-plugin",
-  "version": "1.1.0",
-  "description": "Mini-plugin Obsidian (iOS, Android e Desktop) para sincronizar com o Obsidian Voice Cloud",
+  "name": "voice-cloud-sync",
+  "version": "1.2.0",
+  "description": "Sync AI-organized voice, text, and photo notes from Telegram directly into your vault without GitHub.",
   "main": "main.js",
   "scripts": {
     "build": "node esbuild.config.mjs"

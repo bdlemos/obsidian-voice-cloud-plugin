@@ -39,13 +39,13 @@ export default class VoiceCloudSyncPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
 
-    this.addRibbonIcon("cloud-download", "Sincronizar Voice Cloud", async () => {
+    this.addRibbonIcon("cloud-download", "Sync Voice Cloud notes", async () => {
       await this.syncNow(true);
     });
 
     this.addCommand({
-      id: "voice-cloud-sync-now",
-      name: "Sincronizar notas agora",
+      id: "sync-now",
+      name: "Sync notes now",
       callback: async () => {
         await this.syncNow(true);
       },
@@ -53,42 +53,45 @@ export default class VoiceCloudSyncPlugin extends Plugin {
 
     this.addSettingTab(new VoiceCloudSettingTab(this.app, this));
 
-    // Sincronizar automaticamente ao abrir o app (após o vault carregar)
     this.app.workspace.onLayoutReady(() => {
       if (this.isConfigured()) {
-        this.syncNow(false);
+        void this.syncNow(false);
       }
       this.setupAutoSync();
     });
   }
 
   onunload() {
-    if (this.syncIntervalId !== null) {
-      window.clearInterval(this.syncIntervalId);
-    }
+    this.clearAutoSync();
   }
 
   isConfigured(): boolean {
     return Boolean(this.settings.apiUrl.trim() && this.settings.apiToken.trim());
   }
 
-  setupAutoSync() {
+  private clearAutoSync() {
     if (this.syncIntervalId !== null) {
       window.clearInterval(this.syncIntervalId);
       this.syncIntervalId = null;
     }
+  }
+
+  setupAutoSync() {
+    this.clearAutoSync();
     if (this.settings.autoSyncMinutes > 0 && this.isConfigured()) {
       const ms = this.settings.autoSyncMinutes * 60 * 1000;
-      this.syncIntervalId = window.setInterval(() => {
-        this.syncNow(false);
-      }, ms);
+      this.syncIntervalId = this.registerInterval(
+        window.setInterval(() => {
+          void this.syncNow(false);
+        }, ms)
+      );
     }
   }
 
   async pairWithCode(code: string): Promise<boolean> {
     const baseUrl = this.settings.apiUrl.trim().replace(/\/+$/, "");
     if (!baseUrl) {
-      new Notice("Preencha a URL do servidor antes de conectar.");
+      new Notice("Enter your server URL before connecting.");
       return false;
     }
 
@@ -96,7 +99,7 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       ? "iPhone/iPad"
       : Platform.isAndroidApp
         ? "Android"
-        : "Notebook/Desktop";
+        : "Desktop";
 
     try {
       const res = await requestUrl({
@@ -108,7 +111,7 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       });
 
       if (res.status !== 200 || !res.json?.apiToken) {
-        new Notice(res.json?.error || "Código inválido ou expirado.");
+        new Notice(res.json?.error || "Invalid or expired pairing code.");
         return false;
       }
 
@@ -116,19 +119,25 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       await this.saveSettings();
       this.setupAutoSync();
 
-      new Notice("✅ Conectado ao Voice Cloud!");
+      new Notice("Connected to Voice Cloud Sync.");
       await this.syncNow(true);
       return true;
-    } catch (err) {
-      console.error("Voice Cloud pair error:", err);
-      new Notice("❌ Erro de conexão ao parear.");
+    } catch {
+      new Notice("Connection error while pairing.");
       return false;
     }
   }
 
+  async disconnect() {
+    this.settings.apiToken = "";
+    this.clearAutoSync();
+    await this.saveSettings();
+    new Notice("Disconnected from Voice Cloud Sync.");
+  }
+
   async syncNow(showNotice: boolean) {
     if (!this.isConfigured()) {
-      if (showNotice) new Notice("Conecte o Voice Cloud nas configurações primeiro.");
+      if (showNotice) new Notice("Connect Voice Cloud Sync in settings first.");
       return;
     }
 
@@ -139,7 +148,7 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     };
 
     try {
-      // 1. Baixar notas pendentes
+      // 1. Fetch pending notes from server
       const pendingRes = await requestUrl({
         url: `${baseUrl}/api/notes/pending`,
         method: "GET",
@@ -148,12 +157,12 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       });
 
       if (pendingRes.status === 401) {
-        if (showNotice) new Notice("⚠️ Conexão expirada. Pareie novamente com /conectar.");
+        if (showNotice) new Notice("Connection expired. Pair again with /conectar.");
         return;
       }
 
       if (pendingRes.status !== 200) {
-        if (showNotice) new Notice("❌ Falha ao buscar notas pendentes.");
+        if (showNotice) new Notice("Failed to fetch pending notes.");
         return;
       }
 
@@ -170,7 +179,7 @@ export default class VoiceCloudSyncPlugin extends Plugin {
         }
       }
 
-      // 2. Confirmar entrega para limpar do servidor
+      // 2. Acknowledge delivery so server purges note content
       if (ackIds.length > 0) {
         await requestUrl({
           url: `${baseUrl}/api/notes/ack`,
@@ -179,16 +188,15 @@ export default class VoiceCloudSyncPlugin extends Plugin {
           body: JSON.stringify({ ids: ackIds }),
           throw: false,
         });
-        new Notice(`📥 ${ackIds.length} nova(s) nota(s) sincronizada(s)!`);
+        new Notice(`Synced ${ackIds.length} new note(s).`);
       } else if (showNotice) {
-        new Notice("✅ Tudo atualizado! Nenhuma nota pendente.");
+        new Notice("Up to date. No pending notes.");
       }
 
-      // 3. Enviar índice leve de pastas e nomes de notas para a IA organizar melhor
+      // 3. Upload lightweight folder/note path index (no note content)
       await this.uploadVaultIndex(baseUrl, headers);
-    } catch (err) {
-      console.error("Voice Cloud sync error:", err);
-      if (showNotice) new Notice("❌ Erro ao sincronizar com o Voice Cloud.");
+    } catch {
+      if (showNotice) new Notice("Error syncing with Voice Cloud.");
     }
   }
 
@@ -196,7 +204,6 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     const normalized = normalizePath(rawPath);
     let existing = this.app.vault.getAbstractFileByPath(normalized);
 
-    // Se não encontrou pelo caminho exato, tenta localizar pelo nome do arquivo (.md)
     if (!(existing instanceof TFile)) {
       const targetBase = (normalized.split("/").pop() || normalized).replace(/\.md$/i, "").toLowerCase();
       existing =
@@ -223,7 +230,7 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     }
 
     let finalPath = normalized;
-    if (await this.app.vault.adapter.exists(finalPath)) {
+    if (this.app.vault.getAbstractFileByPath(finalPath)) {
       const base = finalPath.replace(/\.md$/, "");
       finalPath = `${base}-${Date.now()}.md`;
     }
@@ -292,19 +299,19 @@ class VoiceCloudSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl("h2", { text: "Obsidian Voice Cloud" });
+    new Setting(containerEl).setName("Connection").setHeading();
 
     const statusText = this.plugin.isConfigured()
-      ? "✅ Conectado ao Telegram"
-      : "⚠️ Não conectado — envie /conectar no bot do Telegram";
+      ? "Status: connected"
+      : "Status: not connected — send /conectar to your Telegram bot to generate a pairing code.";
     containerEl.createEl("p", { text: statusText });
 
     new Setting(containerEl)
-      .setName("URL do Servidor")
-      .setDesc("Endereço do Cloudflare Worker (ex: https://obsidian-voice-cloud.seu-subdominio.workers.dev)")
+      .setName("Server URL")
+      .setDesc("Base URL of your Voice Cloud server (for example, your Cloudflare Worker URL).")
       .addText((text) =>
         text
-          .setPlaceholder("https://...")
+          .setPlaceholder("https://your-worker.workers.dev")
           .setValue(this.plugin.settings.apiUrl)
           .onChange(async (value) => {
             this.plugin.settings.apiUrl = value.trim();
@@ -313,16 +320,16 @@ class VoiceCloudSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Código de Conexão (Telegram)")
-      .setDesc("Envie /conectar no bot do Telegram, cole o código aqui e clique em Conectar.")
+      .setName("Pairing code")
+      .setDesc("Send /conectar in Telegram, paste the one-time code here, and select Connect.")
       .addText((text) =>
-        text.setPlaceholder("EX: 8492-XK").onChange((value) => {
+        text.setPlaceholder("Example: 8492-XK").onChange((value) => {
           this.pairingCode = value;
         })
       )
       .addButton((btn) =>
         btn
-          .setButtonText("Conectar")
+          .setButtonText("Connect")
           .setCta()
           .onClick(async () => {
             const ok = await this.plugin.pairWithCode(this.pairingCode);
@@ -330,9 +337,11 @@ class VoiceCloudSettingTab extends PluginSettingTab {
           })
       );
 
+    new Setting(containerEl).setName("Sync").setHeading();
+
     new Setting(containerEl)
-      .setName("Sincronização Automática (minutos)")
-      .setDesc("Intervalo para buscar notas novas automaticamente (0 para desativar).")
+      .setName("Auto-sync interval")
+      .setDesc("Minutes between automatic syncs (set to 0 to disable).")
       .addText((text) =>
         text
           .setValue(String(this.plugin.settings.autoSyncMinutes))
@@ -346,12 +355,25 @@ class VoiceCloudSettingTab extends PluginSettingTab {
 
     if (this.plugin.isConfigured()) {
       new Setting(containerEl)
-        .setName("Testar Sincronização")
-        .setDesc("Busca notas pendentes e envia a lista atualizada de pastas para a IA.")
+        .setName("Manual sync")
+        .setDesc("Fetch pending notes and refresh your vault folder index.")
         .addButton((btn) =>
-          btn.setButtonText("Sincronizar agora").onClick(async () => {
+          btn.setButtonText("Sync now").onClick(async () => {
             await this.plugin.syncNow(true);
           })
+        );
+
+      new Setting(containerEl)
+        .setName("Disconnect device")
+        .setDesc("Remove the stored API token from this vault.")
+        .addButton((btn) =>
+          btn
+            .setButtonText("Disconnect")
+            .setWarning()
+            .onClick(async () => {
+              await this.plugin.disconnect();
+              this.display();
+            })
         );
     }
   }

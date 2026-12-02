@@ -1,9 +1,10 @@
 {
-  "id": "obsidian-voice-cloud",
+  "id": "voice-cloud-sync",
   "name": "Voice Cloud Sync",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minAppVersion": "1.5.0",
-  "description": "Sincronize notas de voz e texto do Telegram organizadas por IA direto para o seu Obsidian, sem GitHub.",
+  "description": "Sync AI-organized voice, text, and photo notes from Telegram directly into your vault without GitHub.",
   "author": "Bernardo Dutra Lemos",
+  "authorUrl": "https://github.com/bdlemos",
   "isDesktopOnly": false
 }

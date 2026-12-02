@@ -1,14 +1,32 @@
-# Voice Cloud Sync (Obsidian Plugin)
+# Voice Cloud Sync
 
-Sincronize notas de voz e texto enviadas pelo Telegram (organizadas por IA) diretamente nas pastas do seu cofre Obsidian — compatível com **iPhone (iOS)**, **Android** e **Desktop**, sem precisar de GitHub.
+Sync AI-organized voice messages, text notes, and photos/screenshots from Telegram directly into the folders of your vault — compatible with **iOS**, **Android**, and **Desktop**, with no GitHub setup required.
 
-## Instalação Rápida via BRAT (iPhone, Android e Desktop)
+## Features
 
-1. No Obsidian, vá em **Configurações ➔ Plugins da comunidade ➔ Navegar**.
-2. Instale e ative o plugin **BRAT**.
-3. Abra as configurações do **BRAT**, clique em **Add Beta plugin** e cole:
-   `bdlemos/obsidian-voice-cloud-plugin`
-4. Clique em **Add Plugin** e ative **Voice Cloud Sync** na lista de plugins da comunidade.
-5. Nas configurações do **Voice Cloud Sync**:
-   - Cole a **URL do Servidor**.
-   - Envie `/conectar` no bot do Telegram, cole o código gerado e clique em **Conectar**.
+- **One-step pairing:** Connect your vault using a one-time pairing code generated via `/conectar` in Telegram.
+- **Vault-aware routing:** Organizes incoming notes into your existing folders and connects real `[[wikilinks]]`.
+- **Smart append:** Append new items to existing notes when requested, or create new notes safely without overwriting existing files.
+- **Cross-platform:** Lightweight mobile-first plugin (`isDesktopOnly: false`) with automatic and manual sync.
+
+## Setup
+
+1. Install and enable **Voice Cloud Sync** from Community Plugins (or via BRAT using `bdlemos/obsidian-voice-cloud-plugin`).
+2. Open **Settings → Voice Cloud Sync**.
+3. Enter your **Server URL** (your self-hosted Cloudflare Worker or managed Voice Cloud endpoint).
+4. Send `/conectar` to your Telegram bot, paste the pairing code into **Pairing code**, and select **Connect**.
+
+## Network & Privacy Disclosure
+
+This plugin connects to an external server **only after you explicitly configure a Server URL and pair your device**:
+
+- **Outgoing requests:**
+  - `POST /api/pair` — exchanges your one-time pairing code and device platform (`iPhone/iPad`, `Android`, or `Desktop`) for a device API token.
+  - `GET /api/notes/pending` — fetches approved notes waiting to be written to your vault.
+  - `POST /api/notes/ack` — confirms local delivery so the server purges the delivered note content and metadata.
+  - `POST /api/vault-index` — sends **only folder paths and Markdown file paths** (never the contents of your existing notes) so the AI can suggest existing folders and valid `[[wikilinks]]`.
+- **Local-first:** No existing note contents are ever uploaded by this plugin. You can disconnect at any time from plugin settings or revoke access via `/revogar` in Telegram.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
