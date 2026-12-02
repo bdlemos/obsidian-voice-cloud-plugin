@@ -1,6 +1,6 @@
 {
   "name": "voice-cloud-sync",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Sync AI-organized voice, text, and photo notes from Telegram directly into your vault without GitHub.",
   "main": "main.js",
   "scripts": {

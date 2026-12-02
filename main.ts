@@ -110,12 +110,13 @@ export default class VoiceCloudSyncPlugin extends Plugin {
         throw: false,
       });
 
-      if (res.status !== 200 || !res.json?.apiToken) {
-        new Notice(res.json?.error || "Invalid or expired pairing code.");
+      const pairData = res.json as { apiToken?: string; error?: string } | undefined;
+      if (res.status !== 200 || !pairData?.apiToken) {
+        new Notice(pairData?.error || "Invalid or expired pairing code.");
         return false;
       }
 
-      this.settings.apiToken = res.json.apiToken;
+      this.settings.apiToken = pairData.apiToken;
       await this.saveSettings();
       this.setupAutoSync();
 
@@ -166,7 +167,8 @@ export default class VoiceCloudSyncPlugin extends Plugin {
         return;
       }
 
-      const notes: PendingNotePayload[] = pendingRes.json?.notes || [];
+      const pendingData = pendingRes.json as { notes?: PendingNotePayload[] } | undefined;
+      const notes: PendingNotePayload[] = Array.isArray(pendingData?.notes) ? pendingData.notes : [];
       const ackIds: string[] = [];
 
       for (const note of notes) {
@@ -278,7 +280,8 @@ export default class VoiceCloudSyncPlugin extends Plugin {
   }
 
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const saved = (await this.loadData()) as Partial<VoiceCloudSettings> | null;
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
   }
 
   async saveSettings() {
