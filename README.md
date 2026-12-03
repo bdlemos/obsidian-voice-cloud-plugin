@@ -25,7 +25,10 @@ This plugin connects to an external server **only after you explicitly configure
   - `GET /api/notes/pending` — fetches approved notes waiting to be written to your vault.
   - `POST /api/notes/ack` — confirms local delivery so the server purges the delivered note content and metadata.
   - `POST /api/vault-index` — sends **only folder paths and Markdown file paths** (never the contents of your existing notes) so the AI can suggest existing folders and valid `[[wikilinks]]`.
-- **Local-first:** No existing note contents are ever uploaded by this plugin. You can disconnect at any time from plugin settings or revoke access via `/revogar` in Telegram.
+- **Optional AI Memory (opt-in, OFF by default):**
+  - If you explicitly enable **Enable AI memory** in plugin settings, the plugin computes local SHA-256 hashes of Markdown files (skipping your configured **Excluded folders**) and sends only changed notes to `POST /api/rag/sync` so you can ask questions about your vault in Telegram.
+  - Note chunks and paths are encrypted at rest with per-user AES-256-GCM, and you can purge all indexed data immediately via **Clear memory** in settings or `/limpar-memoria` in Telegram (`DELETE /api/rag/memory`).
+- **Local-first:** By default, no existing note contents are ever uploaded by this plugin. You can disconnect at any time from plugin settings or revoke access via `/revogar` in Telegram.
 
 ## License
 

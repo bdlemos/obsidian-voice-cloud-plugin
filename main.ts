@@ -15,13 +15,27 @@ interface VoiceCloudSettings {
   apiUrl: string;
   apiToken: string;
   autoSyncMinutes: number;
+  ragEnabled: boolean;
+  ragExcludedFolders: string;
+  ragSyncedHashes: Record<string, string>;
 }
 
 const DEFAULT_SETTINGS: VoiceCloudSettings = {
   apiUrl: "",
   apiToken: "",
   autoSyncMinutes: 5,
+  ragEnabled: false,
+  ragExcludedFolders: "",
+  ragSyncedHashes: {},
 };
+
+async function sha256Hex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  const hashBuffer = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
 
 interface PendingNotePayload {
   id: string;
@@ -197,8 +211,125 @@ export default class VoiceCloudSyncPlugin extends Plugin {
 
       // 3. Upload lightweight folder/note path index (no note content)
       await this.uploadVaultIndex(baseUrl, headers);
+
+      // 4. Optional opt-in RAG delta sync (only when explicitly enabled by user)
+      if (this.settings.ragEnabled) {
+        await this.syncRagDelta(baseUrl, headers, showNotice);
+      }
     } catch {
       if (showNotice) new Notice("Error syncing with Voice Cloud.");
+    }
+  }
+
+  async clearRagMemory() {
+    if (!this.isConfigured()) return;
+    const baseUrl = this.settings.apiUrl.trim().replace(/\/+$/, "");
+    const res = await requestUrl({
+      url: `${baseUrl}/api/rag/memory`,
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${this.settings.apiToken}`,
+        "Content-Type": "application/json",
+      },
+      throw: false,
+    });
+    this.settings.ragSyncedHashes = {};
+    await this.saveSettings();
+    if (res.status === 200) {
+      new Notice("Cloud AI memory cleared.");
+    } else {
+      new Notice("Local sync state reset.");
+    }
+  }
+
+  private async syncRagDelta(baseUrl: string, headers: Record<string, string>, showProgress: boolean) {
+    const excluded = this.settings.ragExcludedFolders
+      .split(",")
+      .map((f) => normalizePath(f.trim()).toLowerCase())
+      .filter(Boolean);
+
+    const isExcluded = (filePath: string): boolean => {
+      const lower = filePath.toLowerCase();
+      return excluded.some((folder) => lower === folder || lower.startsWith(`${folder}/`));
+    };
+
+    const currentFiles = this.app.vault.getMarkdownFiles().filter((f) => !isExcluded(f.path));
+    const currentPathSet = new Set(currentFiles.map((f) => f.path));
+    const hashes = { ...this.settings.ragSyncedHashes };
+
+    const deletes = Object.keys(hashes).filter((p) => !currentPathSet.has(p));
+    const toUpsert: Array<{ path: string; hash: string; content: string }> = [];
+
+    for (const file of currentFiles.slice(0, 500)) {
+      const content = await this.app.vault.cachedRead(file);
+      if (!content.trim()) continue;
+      const hash = await sha256Hex(content);
+      if (hashes[file.path] !== hash) {
+        toUpsert.push({ path: file.path, hash, content });
+      }
+    }
+
+    if (deletes.length === 0 && toUpsert.length === 0) return;
+
+    const total = toUpsert.length;
+    const progressNotice =
+      showProgress && total > 0 ? new Notice(`Indexing AI memory: 0/${total} notes...`, 0) : null;
+    const startTime = Date.now();
+    let processed = 0;
+
+    // Enviar deleções + lotes de até 5 notas alteradas com pausa entre lotes (respeita RPM/TPM do Gemini)
+    let pendingDeletes = deletes;
+    for (let i = 0; i < Math.max(1, total); i += 5) {
+      const batch = toUpsert.slice(i, i + 5);
+      if (batch.length === 0 && pendingDeletes.length === 0) break;
+
+      const res = await requestUrl({
+        url: `${baseUrl}/api/rag/sync`,
+        method: "POST",
+        headers,
+        body: JSON.stringify({ upserts: batch, deletes: pendingDeletes }),
+        throw: false,
+      });
+
+      if (res.status === 429 || res.status !== 200) {
+        progressNotice?.hide();
+        if (showProgress) {
+          new Notice(
+            res.status === 429
+              ? `AI memory paused (rate limit): ${processed}/${total} synced — resumes next sync.`
+              : `AI memory sync stopped at ${processed}/${total} notes.`
+          );
+        }
+        return;
+      }
+
+      for (const d of pendingDeletes) {
+        delete hashes[d];
+      }
+      for (const item of batch) {
+        hashes[item.path] = item.hash;
+      }
+      pendingDeletes = [];
+      processed += batch.length;
+      this.settings.ragSyncedHashes = hashes;
+      await this.saveSettings();
+
+      if (progressNotice && processed < total) {
+        const elapsedSec = (Date.now() - startTime) / 1000;
+        const rate = processed / Math.max(elapsedSec, 0.5);
+        const remainingSec = Math.max(1, Math.round((total - processed) / rate));
+        const eta = remainingSec >= 60 ? `~${Math.ceil(remainingSec / 60)}m left` : `~${remainingSec}s left`;
+        progressNotice.setMessage(`Indexing AI memory: ${processed}/${total} notes (${eta})`);
+      }
+
+      if (i + 5 < total) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+      }
+    }
+
+    progressNotice?.hide();
+    if (showProgress && processed > 0) {
+      new Notice(`AI memory synced: ${processed} note(s) indexed.`);
     }
   }
 
@@ -365,6 +496,49 @@ class VoiceCloudSettingTab extends PluginSettingTab {
             await this.plugin.syncNow(true);
           })
         );
+
+      new Setting(containerEl).setName("AI memory (opt-in)").setHeading();
+
+      new Setting(containerEl)
+        .setName("Enable AI memory")
+        .setDesc("Opt-in: syncs changed Markdown notes (delta via SHA-256) so you can ask questions about your vault in Telegram.")
+        .addToggle((toggle) =>
+          toggle.setValue(this.plugin.settings.ragEnabled).onChange(async (value) => {
+            this.plugin.settings.ragEnabled = value;
+            await this.plugin.saveSettings();
+            if (!value) {
+              await this.plugin.clearRagMemory();
+            }
+            this.display();
+          })
+        );
+
+      if (this.plugin.settings.ragEnabled) {
+        new Setting(containerEl)
+          .setName("Excluded folders")
+          .setDesc("Comma-separated folder paths to never sync to AI memory (for example: Private, Templates).")
+          .addText((text) =>
+            text
+              .setPlaceholder("Private, Templates")
+              .setValue(this.plugin.settings.ragExcludedFolders)
+              .onChange(async (value) => {
+                this.plugin.settings.ragExcludedFolders = value;
+                await this.plugin.saveSettings();
+              })
+          );
+
+        new Setting(containerEl)
+          .setName("Clear cloud memory")
+          .setDesc("Delete all indexed note chunks from the server immediately.")
+          .addButton((btn) =>
+            btn
+              .setButtonText("Clear memory")
+              .setWarning()
+              .onClick(async () => {
+                await this.plugin.clearRagMemory();
+              })
+          );
+      }
 
       new Setting(containerEl)
         .setName("Disconnect device")
