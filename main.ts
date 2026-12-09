@@ -333,8 +333,29 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     }
   }
 
+  private validateSafeNotePath(rawPath: string): string | null {
+    if (!rawPath || typeof rawPath !== "string" || rawPath.includes("\0")) return null;
+    const rawTrimmed = rawPath.trim();
+    if (!rawTrimmed || rawTrimmed.startsWith("/") || rawTrimmed.startsWith("\\")) return null;
+    if (rawTrimmed.split(/[\\/]+/).some((seg) => seg === ".." || seg === "." || seg.startsWith("."))) {
+      return null;
+    }
+    const normalized = normalizePath(rawTrimmed);
+    if (!normalized || normalized.startsWith("/") || !/\.md$/i.test(normalized)) {
+      return null;
+    }
+    const segments = normalized.split("/");
+    if (segments.some((seg) => !seg || seg === ".." || seg === "." || seg.startsWith("."))) {
+      return null;
+    }
+    return normalized;
+  }
+
   private async appendOrCreateNote(rawPath: string, content: string): Promise<string | null> {
-    const normalized = normalizePath(rawPath);
+    const normalized = this.validateSafeNotePath(rawPath);
+    if (!normalized) {
+      return null;
+    }
     let existing = this.app.vault.getAbstractFileByPath(normalized);
 
     if (!(existing instanceof TFile)) {
@@ -350,11 +371,14 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       return existing.path;
     }
 
-    return this.saveNoteSafely(rawPath, content);
+    return this.saveNoteSafely(normalized, content);
   }
 
   private async saveNoteSafely(rawPath: string, content: string): Promise<string | null> {
-    const normalized = normalizePath(rawPath);
+    const normalized = this.validateSafeNotePath(rawPath);
+    if (!normalized) {
+      return null;
+    }
     const parts = normalized.split("/");
     const folderPath = parts.slice(0, -1).join("/");
 
