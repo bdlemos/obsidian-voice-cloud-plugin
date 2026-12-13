@@ -1,5 +1,7 @@
 import {
   App,
+  ButtonComponent,
+  Modal,
   Notice,
   Platform,
   Plugin,
@@ -18,6 +20,8 @@ interface VoiceCloudSettings {
   ragEnabled: boolean;
   ragExcludedFolders: string;
   ragSyncedHashes: Record<string, string>;
+  ragSyncedMtimes: Record<string, number>;
+  lastSyncAt: number | null;
 }
 
 const DEFAULT_SETTINGS: VoiceCloudSettings = {
@@ -27,7 +31,47 @@ const DEFAULT_SETTINGS: VoiceCloudSettings = {
   ragEnabled: false,
   ragExcludedFolders: "",
   ragSyncedHashes: {},
+  ragSyncedMtimes: {},
+  lastSyncAt: null,
 };
+
+interface PendingNotePayload {
+  id: string;
+  target_path: string;
+  title: string;
+  markdown_content: string;
+  write_mode?: "create" | "append";
+  target_heading?: string;
+  created_at: string;
+}
+
+interface RagSyncResponse {
+  indexedPaths?: string[];
+  deletedPaths?: string[];
+  quotaReached?: boolean;
+  error?: string;
+}
+
+function normalizeApiUrl(raw: string): string {
+  let url = raw.trim();
+  if (!url) return "";
+
+  if (!/^https?:\/\//i.test(url)) {
+    const isLocal = /^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url);
+    url = `${isLocal ? "http" : "https"}://${url}`;
+  } else if (/^http:\/\//i.test(url)) {
+    const isLocal = /^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url);
+    if (!isLocal) {
+      url = url.replace(/^http:\/\//i, "https://");
+    }
+  }
+
+  url = url.replace(/\/+$/, "");
+  url = url.replace(/\/api$/i, "");
+  url = url.replace(/\/+$/, "");
+
+  return url;
+}
 
 async function sha256Hex(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
@@ -37,18 +81,120 @@ async function sha256Hex(text: string): Promise<string> {
     .join("");
 }
 
-interface PendingNotePayload {
-  id: string;
-  target_path: string;
-  title: string;
-  markdown_content: string;
-  write_mode?: "create" | "append";
-  created_at: string;
+function parseHeadingLine(line: string): { level: number; title: string } | null {
+  const match = line.match(/^(#{1,6})\s+(.*)$/);
+  if (!match) return null;
+  const level = match[1].length;
+  const title = match[2].trim().replace(/\s+#+\s*$/, "");
+  return { level, title };
+}
+
+function insertUnderHeading(
+  currentContent: string,
+  newBlock: string,
+  targetHeading?: string
+): string {
+  const eol = currentContent.includes("\r\n") ? "\r\n" : "\n";
+  const cleanBlock = newBlock.replace(/^(?:\r?\n)+/, "").replace(/(?:\r?\n)+$/, "");
+  const hadTrailingNewline = /\r?\n$/.test(currentContent);
+
+  const appendAtEof = (): string => {
+    if (!currentContent.trim()) {
+      return cleanBlock;
+    }
+    const trimmedEnd = currentContent.replace(/(?:\r?\n)+$/, "");
+    return `${trimmedEnd}${eol}${eol}${cleanBlock}${hadTrailingNewline ? eol : ""}`;
+  };
+
+  const trimmedTarget = targetHeading?.trim() ?? "";
+  if (!trimmedTarget || !currentContent.trim()) {
+    return appendAtEof();
+  }
+
+  const parsedTarget = parseHeadingLine(trimmedTarget);
+  const lines = currentContent.split(/\r?\n/);
+
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let headingIndex = -1;
+  let headingLevel = 0;
+
+  const updateFenceState = (line: string): boolean => {
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (!fenceMatch) return fenceChar !== null;
+    const seq = fenceMatch[1];
+    if (fenceChar === null) {
+      fenceChar = seq[0];
+      fenceLen = seq.length;
+      return true;
+    }
+    if (seq[0] === fenceChar && seq.length >= fenceLen && /^\s*(`{3,}|~{3,})\s*$/.test(line)) {
+      fenceChar = null;
+      fenceLen = 0;
+      return true;
+    }
+    return true;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    if (updateFenceState(lines[i])) continue;
+
+    const parsed = parseHeadingLine(lines[i]);
+    if (!parsed) continue;
+
+    const matches = parsedTarget
+      ? parsed.level === parsedTarget.level &&
+        parsed.title.toLowerCase() === parsedTarget.title.toLowerCase()
+      : parsed.title.toLowerCase() === trimmedTarget.toLowerCase();
+
+    if (matches) {
+      headingIndex = i;
+      headingLevel = parsed.level;
+      break;
+    }
+  }
+
+  if (headingIndex === -1) {
+    return appendAtEof();
+  }
+
+  // Walk to the end of this section (line immediately before the next heading of level <= headingLevel, or EOF)
+  let sectionEndIndex = lines.length;
+  for (let i = headingIndex + 1; i < lines.length; i++) {
+    if (updateFenceState(lines[i])) continue;
+
+    const parsed = parseHeadingLine(lines[i]);
+    if (parsed && parsed.level <= headingLevel) {
+      sectionEndIndex = i;
+      break;
+    }
+  }
+
+  // Find the last non-blank line within the section (never moving above the heading itself)
+  let insertAt = sectionEndIndex;
+  while (insertAt > headingIndex + 1 && lines[insertAt - 1].trim() === "") {
+    insertAt--;
+  }
+
+  const beforeLines = lines.slice(0, insertAt);
+  const afterLines = lines.slice(sectionEndIndex);
+  const blockLines = cleanBlock.split(/\r?\n/);
+
+  const resultLines: string[] = [...beforeLines, "", ...blockLines];
+  if (afterLines.length > 0) {
+    resultLines.push("", ...afterLines);
+  } else if (hadTrailingNewline) {
+    resultLines.push("");
+  }
+
+  return resultLines.join(eol);
 }
 
 export default class VoiceCloudSyncPlugin extends Plugin {
   settings: VoiceCloudSettings = { ...DEFAULT_SETTINGS };
+  isSyncing = false;
   private syncIntervalId: number | null = null;
+  private syncStateListeners = new Set<() => void>();
 
   async onload() {
     await this.loadSettings();
@@ -77,10 +223,24 @@ export default class VoiceCloudSyncPlugin extends Plugin {
 
   onunload() {
     this.clearAutoSync();
+    this.syncStateListeners.clear();
+  }
+
+  onSyncStateChange(listener: () => void): () => void {
+    this.syncStateListeners.add(listener);
+    return () => {
+      this.syncStateListeners.delete(listener);
+    };
+  }
+
+  private notifySyncStateChange() {
+    for (const listener of this.syncStateListeners) {
+      listener();
+    }
   }
 
   isConfigured(): boolean {
-    return Boolean(this.settings.apiUrl.trim() && this.settings.apiToken.trim());
+    return Boolean(normalizeApiUrl(this.settings.apiUrl) && this.settings.apiToken.trim());
   }
 
   private clearAutoSync() {
@@ -103,10 +263,15 @@ export default class VoiceCloudSyncPlugin extends Plugin {
   }
 
   async pairWithCode(code: string): Promise<boolean> {
-    const baseUrl = this.settings.apiUrl.trim().replace(/\/+$/, "");
+    const baseUrl = normalizeApiUrl(this.settings.apiUrl);
     if (!baseUrl) {
       new Notice("Enter your server URL before connecting.");
       return false;
+    }
+
+    if (this.settings.apiUrl !== baseUrl) {
+      this.settings.apiUrl = baseUrl;
+      await this.saveSettings();
     }
 
     const deviceName = Platform.isIosApp
@@ -147,16 +312,25 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     this.settings.apiToken = "";
     this.clearAutoSync();
     await this.saveSettings();
+    this.notifySyncStateChange();
     new Notice("Disconnected from Voice Cloud Sync.");
   }
 
   async syncNow(showNotice: boolean) {
+    if (this.isSyncing) {
+      if (showNotice) new Notice("Sync already in progress...");
+      return;
+    }
+
     if (!this.isConfigured()) {
       if (showNotice) new Notice("Connect Voice Cloud Sync in settings first.");
       return;
     }
 
-    const baseUrl = this.settings.apiUrl.trim().replace(/\/+$/, "");
+    this.isSyncing = true;
+    this.notifySyncStateChange();
+
+    const baseUrl = normalizeApiUrl(this.settings.apiUrl);
     const headers = {
       Authorization: `Bearer ${this.settings.apiToken}`,
       "Content-Type": "application/json",
@@ -188,7 +362,11 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       for (const note of notes) {
         const finalPath =
           note.write_mode === "append"
-            ? await this.appendOrCreateNote(note.target_path, note.markdown_content)
+            ? await this.appendOrCreateNote(
+                note.target_path,
+                note.markdown_content,
+                note.target_heading
+              )
             : await this.saveNoteSafely(note.target_path, note.markdown_content);
         if (finalPath) {
           ackIds.push(note.id);
@@ -197,14 +375,23 @@ export default class VoiceCloudSyncPlugin extends Plugin {
 
       // 2. Acknowledge delivery so server purges note content
       if (ackIds.length > 0) {
-        await requestUrl({
+        const ackRes = await requestUrl({
           url: `${baseUrl}/api/notes/ack`,
           method: "POST",
           headers,
           body: JSON.stringify({ ids: ackIds }),
           throw: false,
         });
-        new Notice(`Synced ${ackIds.length} new note(s).`);
+        if (ackRes.status === 200) {
+          new Notice(`Synced ${ackIds.length} new note(s).`);
+        } else {
+          console.error(
+            `[Voice Cloud Sync] Failed to acknowledge ${ackIds.length} note(s): HTTP ${ackRes.status}`
+          );
+          new Notice(
+            `Saved ${ackIds.length} note(s) locally, but server acknowledgement failed (HTTP ${ackRes.status}).`
+          );
+        }
       } else if (showNotice) {
         new Notice("Up to date. No pending notes.");
       }
@@ -216,14 +403,20 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       if (this.settings.ragEnabled) {
         await this.syncRagDelta(baseUrl, headers, showNotice);
       }
+
+      this.settings.lastSyncAt = Date.now();
+      await this.saveSettings();
     } catch {
       if (showNotice) new Notice("Error syncing with Voice Cloud.");
+    } finally {
+      this.isSyncing = false;
+      this.notifySyncStateChange();
     }
   }
 
   async clearRagMemory() {
     if (!this.isConfigured()) return;
-    const baseUrl = this.settings.apiUrl.trim().replace(/\/+$/, "");
+    const baseUrl = normalizeApiUrl(this.settings.apiUrl);
     const res = await requestUrl({
       url: `${baseUrl}/api/rag/memory`,
       method: "DELETE",
@@ -234,7 +427,9 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       throw: false,
     });
     this.settings.ragSyncedHashes = {};
+    this.settings.ragSyncedMtimes = {};
     await this.saveSettings();
+    this.notifySyncStateChange();
     if (res.status === 200) {
       new Notice("Cloud AI memory cleared.");
     } else {
@@ -242,13 +437,18 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     }
   }
 
-  private async syncRagDelta(baseUrl: string, headers: Record<string, string>, showProgress: boolean) {
+  private async syncRagDelta(
+    baseUrl: string,
+    headers: Record<string, string>,
+    showProgress: boolean
+  ) {
     const excluded = this.settings.ragExcludedFolders
       .split(",")
       .map((f) => normalizePath(f.trim()).toLowerCase())
       .filter(Boolean);
 
     const isExcluded = (filePath: string): boolean => {
+      if (/(\/|^)\./.test(filePath)) return true;
       const lower = filePath.toLowerCase();
       return excluded.some((folder) => lower === folder || lower.startsWith(`${folder}/`));
     };
@@ -256,20 +456,36 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     const currentFiles = this.app.vault.getMarkdownFiles().filter((f) => !isExcluded(f.path));
     const currentPathSet = new Set(currentFiles.map((f) => f.path));
     const hashes = { ...this.settings.ragSyncedHashes };
+    const mtimes = { ...this.settings.ragSyncedMtimes };
+    let mtimesUpdated = false;
 
     const deletes = Object.keys(hashes).filter((p) => !currentPathSet.has(p));
-    const toUpsert: Array<{ path: string; hash: string; content: string }> = [];
+    const toUpsert: Array<{ path: string; hash: string; content: string; mtime: number }> = [];
 
     for (const file of currentFiles.slice(0, 500)) {
+      const mtime = file.stat.mtime;
+      if (hashes[file.path] && mtimes[file.path] === mtime) {
+        continue;
+      }
+
       const content = await this.app.vault.cachedRead(file);
       if (!content.trim()) continue;
       const hash = await sha256Hex(content);
       if (hashes[file.path] !== hash) {
-        toUpsert.push({ path: file.path, hash, content });
+        toUpsert.push({ path: file.path, hash, content, mtime });
+      } else {
+        mtimes[file.path] = mtime;
+        mtimesUpdated = true;
       }
     }
 
-    if (deletes.length === 0 && toUpsert.length === 0) return;
+    if (deletes.length === 0 && toUpsert.length === 0) {
+      if (mtimesUpdated) {
+        this.settings.ragSyncedMtimes = mtimes;
+        await this.saveSettings();
+      }
+      return;
+    }
 
     const total = toUpsert.length;
     const progressNotice =
@@ -287,7 +503,10 @@ export default class VoiceCloudSyncPlugin extends Plugin {
         url: `${baseUrl}/api/rag/sync`,
         method: "POST",
         headers,
-        body: JSON.stringify({ upserts: batch, deletes: pendingDeletes }),
+        body: JSON.stringify({
+          upserts: batch.map(({ path, hash, content }) => ({ path, hash, content })),
+          deletes: pendingDeletes,
+        }),
         throw: false,
       });
 
@@ -303,22 +522,59 @@ export default class VoiceCloudSyncPlugin extends Plugin {
         return;
       }
 
-      for (const d of pendingDeletes) {
+      let syncResp: RagSyncResponse | undefined;
+      try {
+        syncResp = res.json as RagSyncResponse | undefined;
+      } catch {
+        syncResp = undefined;
+      }
+
+      const deletedList = Array.isArray(syncResp?.deletedPaths)
+        ? syncResp.deletedPaths
+        : pendingDeletes;
+      for (const d of deletedList) {
         delete hashes[d];
+        delete mtimes[d];
       }
-      for (const item of batch) {
-        hashes[item.path] = item.hash;
+
+      const batchByPath = new Map(batch.map((item) => [item.path, item]));
+      if (Array.isArray(syncResp?.indexedPaths)) {
+        for (const indexedPath of syncResp.indexedPaths) {
+          const item = batchByPath.get(indexedPath);
+          if (item) {
+            hashes[item.path] = item.hash;
+            mtimes[item.path] = item.mtime;
+          }
+        }
+        processed += syncResp.indexedPaths.length;
+      } else {
+        for (const item of batch) {
+          hashes[item.path] = item.hash;
+          mtimes[item.path] = item.mtime;
+        }
+        processed += batch.length;
       }
+
       pendingDeletes = [];
-      processed += batch.length;
       this.settings.ragSyncedHashes = hashes;
+      this.settings.ragSyncedMtimes = mtimes;
       await this.saveSettings();
+      this.notifySyncStateChange();
+
+      if (syncResp?.quotaReached) {
+        progressNotice?.hide();
+        new Notice(
+          "AI memory plan limit reached. Upgrade your plan or exclude folders to index more notes."
+        );
+        return;
+      }
 
       if (progressNotice && processed < total) {
         const elapsedSec = (Date.now() - startTime) / 1000;
         const rate = processed / Math.max(elapsedSec, 0.5);
         const remainingSec = Math.max(1, Math.round((total - processed) / rate));
-        const eta = remainingSec >= 60 ? `~${Math.ceil(remainingSec / 60)}m left` : `~${remainingSec}s left`;
+        const eta =
+          remainingSec >= 60 ? `~${Math.ceil(remainingSec / 60)}m left` : `~${remainingSec}s left`;
         progressNotice.setMessage(`Indexing AI memory: ${processed}/${total} notes (${eta})`);
       }
 
@@ -351,7 +607,11 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     return normalized;
   }
 
-  private async appendOrCreateNote(rawPath: string, content: string): Promise<string | null> {
+  private async appendOrCreateNote(
+    rawPath: string,
+    content: string,
+    targetHeading?: string
+  ): Promise<string | null> {
     const normalized = this.validateSafeNotePath(rawPath);
     if (!normalized) {
       return null;
@@ -359,7 +619,9 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     let existing = this.app.vault.getAbstractFileByPath(normalized);
 
     if (!(existing instanceof TFile)) {
-      const targetBase = (normalized.split("/").pop() || normalized).replace(/\.md$/i, "").toLowerCase();
+      const targetBase = (normalized.split("/").pop() || normalized)
+        .replace(/\.md$/i, "")
+        .toLowerCase();
       existing =
         this.app.vault
           .getMarkdownFiles()
@@ -367,7 +629,9 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     }
 
     if (existing instanceof TFile) {
-      await this.app.vault.append(existing, `\n\n${content}`);
+      await this.app.vault.process(existing, (current) =>
+        insertUnderHeading(current, content, targetHeading)
+      );
       return existing.path;
     }
 
@@ -413,10 +677,11 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     const notes: string[] = [];
 
     for (const file of this.app.vault.getAllLoadedFiles()) {
+      if (!file.path || file.path === "/" || /(\/|^)\./.test(file.path)) {
+        continue;
+      }
       if (file instanceof TFolder) {
-        if (file.path && file.path !== "/" && !file.path.startsWith(".")) {
-          folders.push(file.path);
-        }
+        folders.push(file.path);
       } else if (file.path.endsWith(".md")) {
         notes.push(file.path);
       }
@@ -436,7 +701,14 @@ export default class VoiceCloudSyncPlugin extends Plugin {
 
   async loadSettings() {
     const saved = (await this.loadData()) as Partial<VoiceCloudSettings> | null;
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+    this.settings = {
+      ...DEFAULT_SETTINGS,
+      ...saved,
+      apiUrl: normalizeApiUrl(saved?.apiUrl ?? ""),
+      ragSyncedHashes: { ...(saved?.ragSyncedHashes ?? {}) },
+      ragSyncedMtimes: { ...(saved?.ragSyncedMtimes ?? {}) },
+      lastSyncAt: typeof saved?.lastSyncAt === "number" ? saved.lastSyncAt : null,
+    };
   }
 
   async saveSettings() {
@@ -444,38 +716,138 @@ export default class VoiceCloudSyncPlugin extends Plugin {
   }
 }
 
+class ConfirmModal extends Modal {
+  private title: string;
+  private message: string;
+  private confirmLabel: string;
+  private onResult: (confirmed: boolean) => void;
+  private resolved = false;
+
+  constructor(
+    app: App,
+    title: string,
+    message: string,
+    confirmLabel: string,
+    onResult: (confirmed: boolean) => void
+  ) {
+    super(app);
+    this.title = title;
+    this.message = message;
+    this.confirmLabel = confirmLabel;
+    this.onResult = onResult;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h3", { text: this.title });
+    contentEl.createEl("p", { text: this.message });
+
+    new Setting(contentEl)
+      .addButton((btn) =>
+        btn.setButtonText("Cancel").onClick(() => {
+          this.resolved = true;
+          this.close();
+          this.onResult(false);
+        })
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(this.confirmLabel)
+          .setWarning()
+          .onClick(() => {
+            this.resolved = true;
+            this.close();
+            this.onResult(true);
+          })
+      );
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    if (!this.resolved) {
+      this.resolved = true;
+      this.onResult(false);
+    }
+  }
+}
+
 class VoiceCloudSettingTab extends PluginSettingTab {
   plugin: VoiceCloudSyncPlugin;
   private pairingCode = "";
+  private statusEl: HTMLElement | null = null;
+  private syncButton: ButtonComponent | null = null;
+  private unsubscribeSyncState: (() => void) | null = null;
 
   constructor(app: App, plugin: VoiceCloudSyncPlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
 
+  private formatStatusText(): string {
+    if (!this.plugin.isConfigured()) {
+      return "Status: not connected — send /conectar to your Telegram bot to generate a pairing code.";
+    }
+    const lastSyncLabel = this.plugin.settings.lastSyncAt
+      ? new Date(this.plugin.settings.lastSyncAt).toLocaleString()
+      : "never";
+    const ragCount = Object.keys(this.plugin.settings.ragSyncedHashes).length;
+    const ragSummary = this.plugin.settings.ragEnabled
+      ? `${ragCount} note(s) indexed`
+      : ragCount > 0
+        ? `off (${ragCount} cached)`
+        : "off";
+    return `Status: connected · Last sync: ${lastSyncLabel} · AI memory: ${ragSummary}`;
+  }
+
+  private updateSyncUi(): void {
+    if (this.statusEl) {
+      this.statusEl.setText(this.formatStatusText());
+    }
+    if (this.syncButton) {
+      this.syncButton
+        .setDisabled(this.plugin.isSyncing)
+        .setButtonText(this.plugin.isSyncing ? "Syncing..." : "Sync now");
+    }
+  }
+
+  hide(): void {
+    if (this.unsubscribeSyncState) {
+      this.unsubscribeSyncState();
+      this.unsubscribeSyncState = null;
+    }
+    this.statusEl = null;
+    this.syncButton = null;
+  }
+
   display(): void {
+    this.hide();
+
     const { containerEl } = this;
     containerEl.empty();
 
     new Setting(containerEl).setName("Connection").setHeading();
 
-    const statusText = this.plugin.isConfigured()
-      ? "Status: connected"
-      : "Status: not connected — send /conectar to your Telegram bot to generate a pairing code.";
-    containerEl.createEl("p", { text: statusText });
+    this.statusEl = containerEl.createEl("p", { text: this.formatStatusText() });
 
     new Setting(containerEl)
       .setName("Server URL")
       .setDesc("Base URL of your Voice Cloud server (for example, your Cloudflare Worker URL).")
-      .addText((text) =>
+      .addText((text) => {
         text
           .setPlaceholder("https://your-worker.workers.dev")
           .setValue(this.plugin.settings.apiUrl)
           .onChange(async (value) => {
-            this.plugin.settings.apiUrl = value.trim();
+            this.plugin.settings.apiUrl = normalizeApiUrl(value);
             await this.plugin.saveSettings();
-          })
-      );
+          });
+        text.inputEl.addEventListener("blur", () => {
+          const normalized = normalizeApiUrl(text.getValue());
+          if (text.getValue() !== normalized) {
+            text.setValue(normalized);
+          }
+        });
+      });
 
     new Setting(containerEl)
       .setName("Pairing code")
@@ -515,24 +887,46 @@ class VoiceCloudSettingTab extends PluginSettingTab {
       new Setting(containerEl)
         .setName("Manual sync")
         .setDesc("Fetch pending notes and refresh your vault folder index.")
-        .addButton((btn) =>
-          btn.setButtonText("Sync now").onClick(async () => {
-            await this.plugin.syncNow(true);
-          })
-        );
+        .addButton((btn) => {
+          this.syncButton = btn;
+          btn
+            .setButtonText(this.plugin.isSyncing ? "Syncing..." : "Sync now")
+            .setDisabled(this.plugin.isSyncing)
+            .onClick(async () => {
+              await this.plugin.syncNow(true);
+            });
+        });
 
       new Setting(containerEl).setName("AI memory (opt-in)").setHeading();
 
       new Setting(containerEl)
         .setName("Enable AI memory")
-        .setDesc("Opt-in: syncs changed Markdown notes (delta via SHA-256) so you can ask questions about your vault in Telegram.")
+        .setDesc(
+          "Opt-in: syncs changed Markdown notes (delta via SHA-256) so you can ask questions about your vault in Telegram."
+        )
         .addToggle((toggle) =>
           toggle.setValue(this.plugin.settings.ragEnabled).onChange(async (value) => {
-            this.plugin.settings.ragEnabled = value;
-            await this.plugin.saveSettings();
             if (!value) {
-              await this.plugin.clearRagMemory();
+              new ConfirmModal(
+                this.app,
+                "Disable AI memory?",
+                "Disabling AI memory will delete all indexed notes from your cloud AI memory. You can re-enable and re-index at any time.",
+                "Disable & clear",
+                async (confirmed) => {
+                  if (!confirmed) {
+                    toggle.setValue(true);
+                    return;
+                  }
+                  this.plugin.settings.ragEnabled = false;
+                  await this.plugin.saveSettings();
+                  await this.plugin.clearRagMemory();
+                  this.display();
+                }
+              ).open();
+              return;
             }
+            this.plugin.settings.ragEnabled = true;
+            await this.plugin.saveSettings();
             this.display();
           })
         );
@@ -540,7 +934,9 @@ class VoiceCloudSettingTab extends PluginSettingTab {
       if (this.plugin.settings.ragEnabled) {
         new Setting(containerEl)
           .setName("Excluded folders")
-          .setDesc("Comma-separated folder paths to never sync to AI memory (for example: Private, Templates).")
+          .setDesc(
+            "Comma-separated folder paths to never sync to AI memory (for example: Private, Templates)."
+          )
           .addText((text) =>
             text
               .setPlaceholder("Private, Templates")
@@ -558,8 +954,17 @@ class VoiceCloudSettingTab extends PluginSettingTab {
             btn
               .setButtonText("Clear memory")
               .setWarning()
-              .onClick(async () => {
-                await this.plugin.clearRagMemory();
+              .onClick(() => {
+                new ConfirmModal(
+                  this.app,
+                  "Clear cloud AI memory?",
+                  "This will delete all indexed note chunks from the server and reset local AI sync state.",
+                  "Clear memory",
+                  async (confirmed) => {
+                    if (!confirmed) return;
+                    await this.plugin.clearRagMemory();
+                  }
+                ).open();
               })
           );
       }
@@ -577,5 +982,9 @@ class VoiceCloudSettingTab extends PluginSettingTab {
             })
         );
     }
+
+    this.unsubscribeSyncState = this.plugin.onSyncStateChange(() => {
+      this.updateSyncUi();
+    });
   }
 }
