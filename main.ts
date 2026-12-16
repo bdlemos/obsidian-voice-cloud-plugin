@@ -40,8 +40,9 @@ interface PendingNotePayload {
   target_path: string;
   title: string;
   markdown_content: string;
-  write_mode?: "create" | "append";
+  write_mode?: "create" | "append" | "move";
   target_heading?: string;
+  source_path?: string;
   created_at: string;
 }
 
@@ -334,6 +335,7 @@ export default class VoiceCloudSyncPlugin extends Plugin {
     const headers = {
       Authorization: `Bearer ${this.settings.apiToken}`,
       "Content-Type": "application/json",
+      "X-Plugin-Version": this.manifest.version,
     };
 
     try {
@@ -358,8 +360,21 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       const pendingData = pendingRes.json as { notes?: PendingNotePayload[] } | undefined;
       const notes: PendingNotePayload[] = Array.isArray(pendingData?.notes) ? pendingData.notes : [];
       const ackIds: string[] = [];
+      let savedCount = 0;
+      let movedCount = 0;
 
       for (const note of notes) {
+        if (note.write_mode === "move") {
+          const moveResult = await this.moveNoteSafely(note.source_path, note.target_path);
+          if (moveResult === "moved") {
+            movedCount++;
+            ackIds.push(note.id);
+          } else if (moveResult === "skipped_ack") {
+            ackIds.push(note.id);
+          }
+          continue;
+        }
+
         const finalPath =
           note.write_mode === "append"
             ? await this.appendOrCreateNote(
@@ -369,6 +384,7 @@ export default class VoiceCloudSyncPlugin extends Plugin {
               )
             : await this.saveNoteSafely(note.target_path, note.markdown_content);
         if (finalPath) {
+          savedCount++;
           ackIds.push(note.id);
         }
       }
@@ -383,13 +399,19 @@ export default class VoiceCloudSyncPlugin extends Plugin {
           throw: false,
         });
         if (ackRes.status === 200) {
-          new Notice(`Synced ${ackIds.length} new note(s).`);
+          if (savedCount > 0 && movedCount > 0) {
+            new Notice(`Synced ${savedCount} note(s) and moved ${movedCount} note(s).`);
+          } else if (movedCount > 0) {
+            new Notice(`Moved ${movedCount} note(s) and updated links.`);
+          } else if (savedCount > 0) {
+            new Notice(`Synced ${savedCount} new note(s).`);
+          }
         } else {
           console.error(
             `[Voice Cloud Sync] Failed to acknowledge ${ackIds.length} note(s): HTTP ${ackRes.status}`
           );
           new Notice(
-            `Saved ${ackIds.length} note(s) locally, but server acknowledgement failed (HTTP ${ackRes.status}).`
+            `Processed ${ackIds.length} note(s) locally, but server acknowledgement failed (HTTP ${ackRes.status}).`
           );
         }
       } else if (showNotice) {
@@ -605,6 +627,58 @@ export default class VoiceCloudSyncPlugin extends Plugin {
       return null;
     }
     return normalized;
+  }
+
+  private async moveNoteSafely(
+    rawSourcePath: string | undefined,
+    rawTargetPath: string
+  ): Promise<"moved" | "skipped_ack" | "invalid"> {
+    const safeSource = rawSourcePath ? this.validateSafeNotePath(rawSourcePath) : null;
+    const safeTarget = this.validateSafeNotePath(rawTargetPath);
+    if (!safeSource || !safeTarget) {
+      console.warn("[Voice Cloud Sync] Skipping unsafe or incomplete move:", {
+        sourcePath: rawSourcePath,
+        targetPath: rawTargetPath,
+      });
+      return "invalid";
+    }
+
+    const sourceFile = this.app.vault.getAbstractFileByPath(safeSource);
+    if (!(sourceFile instanceof TFile)) {
+      console.warn(
+        `[Voice Cloud Sync] Skipping move — source file not found (already moved or deleted): ${safeSource}`
+      );
+      return "skipped_ack";
+    }
+
+    if (safeSource === safeTarget) {
+      console.warn(`[Voice Cloud Sync] Skipping move — source and target are identical: ${safeSource}`);
+      return "skipped_ack";
+    }
+
+    const existingDest = this.app.vault.getAbstractFileByPath(safeTarget);
+    if (existingDest) {
+      console.warn(`[Voice Cloud Sync] Skipping move — destination already exists: ${safeTarget}`);
+      new Notice(`Voice Cloud: skipped move — destination already exists (${safeTarget})`);
+      return "skipped_ack";
+    }
+
+    const parts = safeTarget.split("/");
+    const folderPath = parts.slice(0, -1).join("/");
+    if (folderPath) {
+      await this.ensureFolderExists(folderPath);
+    }
+
+    try {
+      await this.app.fileManager.renameFile(sourceFile, safeTarget);
+      return "moved";
+    } catch (err) {
+      console.error(
+        `[Voice Cloud Sync] Failed to move "${safeSource}" to "${safeTarget}":`,
+        err
+      );
+      return "invalid";
+    }
   }
 
   private async appendOrCreateNote(
